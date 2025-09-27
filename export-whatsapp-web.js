@@ -4,7 +4,16 @@ const fs = require('fs');
 
 console.log('🚀 WhatsApp Web Contact Extractor');
 console.log('📱 Using whatsapp-web.js with real browser automation');
-console.log('💡 This should access all your chats and contacts\n');
+console.log('💡 Extracting contacts ONLY from individual chats and group participants');
+console.log('📵 Phone book contacts will be excluded\n');
+
+// Configuration
+const CONFIG = {
+    EXTRACT_FROM_PHONE_BOOK: false,  // Set to false to exclude phone contacts
+    EXTRACT_FROM_INDIVIDUAL_CHATS: true,
+    EXTRACT_FROM_GROUP_PARTICIPANTS: true,
+    MAX_RETRIES_PER_CHAT: 3
+};
 
 // Create WhatsApp client
 const client = new Client({
@@ -70,9 +79,28 @@ client.on('disconnected', (reason) => {
 
 async function extractAllContacts() {
     try {
-        console.log('📋 Step 1: Getting all chats...');
+        console.log('📋 Step 1: Getting all chats (including archived)...');
+        
+        // Get all chats - this should include both active and archived
         chats = await client.getChats();
-        console.log(`✅ Found ${chats.length} chats`);
+        console.log(`✅ Found ${chats.length} total chats`);
+        
+        // Log breakdown of chat types for debugging
+        const activeChats = chats.filter(chat => !chat.archived);
+        const archivedChats = chats.filter(chat => chat.archived);
+        const individualChats = chats.filter(chat => !chat.isGroup);
+        const groupChats = chats.filter(chat => chat.isGroup);
+        
+        console.log(`📊 Chat breakdown:`);
+        console.log(`   • Active chats: ${activeChats.length}`);
+        console.log(`   • Archived chats: ${archivedChats.length}`);
+        console.log(`   • Individual chats: ${individualChats.length}`);
+        console.log(`   • Group chats: ${groupChats.length}`);
+        
+        if (chats.length >= 500) {
+            console.log('⚠️ WARNING: Found exactly 500 chats - this might indicate a limit.');
+            console.log('   If you have more than 500 chats, some may be missing.');
+        }
 
         console.log('📱 Step 2: Getting contacts from chats...');
         let contactCount = 0;
@@ -86,32 +114,46 @@ async function extractAllContacts() {
                 console.log(`📊 Processing chat ${i + 1}/${chats.length} (${Math.round((i + 1) / chats.length * 100)}%)`);
             }
 
-            try {
-                if (chat.isGroup) {
-                    groupCount++;
-                    // For group chats, get all participants
-                    const participants = chat.participants || [];
-                    
-                    for (const participant of participants) {
-                        if (participant.id && participant.id._serialized) {
-                            const contact = await client.getContactById(participant.id._serialized);
-                            if (contact && !contact.isMe) {
-                                addContactToMap(contact, 'group_participant');
-                                contactCount++;
+            let retryCount = 0;
+            while (retryCount <= CONFIG.MAX_RETRIES_PER_CHAT) {
+                try {
+                    if (chat.isGroup && CONFIG.EXTRACT_FROM_GROUP_PARTICIPANTS) {
+                        groupCount++;
+                        // For group chats, get all participants
+                        const participants = chat.participants || [];
+                        
+                        for (const participant of participants) {
+                            if (participant.id && participant.id._serialized) {
+                                try {
+                                    const contact = await client.getContactById(participant.id._serialized);
+                                    if (contact && !contact.isMe) {
+                                        addContactToMap(contact, 'group_participant');
+                                        contactCount++;
+                                    }
+                                } catch (participantError) {
+                                    // Skip problematic participants
+                                    continue;
+                                }
                             }
                         }
+                    } else if (!chat.isGroup && CONFIG.EXTRACT_FROM_INDIVIDUAL_CHATS) {
+                        // For individual chats, get the contact
+                        const contact = await chat.getContact();
+                        if (contact && !contact.isMe) {
+                            addContactToMap(contact, 'individual_chat');
+                            contactCount++;
+                        }
                     }
-                } else {
-                    // For individual chats, get the contact
-                    const contact = await chat.getContact();
-                    if (contact && !contact.isMe) {
-                        addContactToMap(contact, 'individual_chat');
-                        contactCount++;
+                    break; // Success, exit retry loop
+                } catch (chatError) {
+                    retryCount++;
+                    if (retryCount > CONFIG.MAX_RETRIES_PER_CHAT) {
+                        console.log(`⚠️ Skipped chat ${i + 1} after ${CONFIG.MAX_RETRIES_PER_CHAT} retries: ${chatError.message}`);
+                    } else {
+                        // Wait before retry
+                        await new Promise(resolve => setTimeout(resolve, 200));
                     }
                 }
-            } catch (chatError) {
-                // Skip problematic chats
-                console.log(`⚠️ Skipped chat ${i + 1}: ${chatError.message}`);
             }
 
             // Small delay to avoid overwhelming WhatsApp
@@ -125,24 +167,16 @@ async function extractAllContacts() {
         console.log(`   • Individual chats: ${chats.length - groupCount}`);
         console.log(`   • Group chats: ${groupCount}`);
         console.log(`   • Unique contacts found: ${contacts.size}`);
+        console.log(`   • Configuration used:`);
+        console.log(`     - Extract from individual chats: ${CONFIG.EXTRACT_FROM_INDIVIDUAL_CHATS}`);
+        console.log(`     - Extract from group participants: ${CONFIG.EXTRACT_FROM_GROUP_PARTICIPANTS}`);
+        console.log(`     - Extract from phone book: ${CONFIG.EXTRACT_FROM_PHONE_BOOK}`);
 
-        console.log('\n📱 Step 3: Getting additional contact information...');
+        console.log('\n📱 Step 3: Skipping phone book contacts (only extracting from chats)...');
+        console.log('� Note: Only contacts from individual chats and group participants will be exported');
         
-        // Try to get all contacts directly (this might include phone book contacts)
-        try {
-            const allContacts = await client.getContacts();
-            console.log(`📞 Found ${allContacts.length} contacts from phone book`);
-            
-            for (const contact of allContacts) {
-                if (!contact.isMe && contact.id && contact.id._serialized) {
-                    addContactToMap(contact, 'phonebook');
-                }
-            }
-            
-            console.log(`📊 Total unique contacts after adding phone book: ${contacts.size}`);
-        } catch (contactError) {
-            console.log('⚠️ Could not get phone book contacts:', contactError.message);
-        }
+        // Skip phone book contacts as requested by user
+        console.log(`📊 Final count from chats only: ${contacts.size} unique contacts`);
 
         // Export the contacts
         await exportContacts();
